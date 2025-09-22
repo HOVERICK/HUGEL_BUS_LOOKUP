@@ -7,7 +7,7 @@
 <style>
 :root { --maxw: 820px; }
 * { box-sizing: border-box; }
-body { font-family: -apple-system, BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans KR",Arial,"Apple SD Gothic Neo","맑은 고딕",sans-serif; margin:0; background:#f7f7fb; color:#111; }
+body { font-family: -apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,"Noto Sans KR",Arial,"Apple SD Gothic Neo","맑은 고딕",sans-serif; margin:0; background:#f7f7fb; color:#111; }
 .header { max-width: var(--maxw); margin:24px auto 0; padding:0 16px; }
 .h1 { font-size:20px; font-weight:700; margin:8px 0 4px; }
 .sub { color:#666; font-size:14px; margin-bottom:12px; }
@@ -24,12 +24,13 @@ tr:hover td { background:#fcfcff; }
 .count { font-size:12px; color:#666; margin:10px 0 0; }
 .footer { max-width:var(--maxw); margin:8px auto 24px; padding:0 16px; color:#888; font-size:12px; }
 .badge { display:inline-block; font-size:11px; padding:3px 8px; border-radius:999px; background:#eef; color:#225; margin-left:6px; }
+.err { color:#c00; font-size:12px; margin-top:6px; }
 </style>
 </head>
 <body>
   <div class="header">
     <div class="h1">휴젤 워크숍 · 버스 검색 <span class="badge">Yamoiza</span></div>
-    <div class="sub">이름을 입력하면 이름 / 부서 / 소속 / 탑승지 / 호차(사당역: '-')를 확인할 수 있습니다.</div>
+    <div class="sub">이름을 입력하면 이름 / 부서 / 소속 / <b>승하차지</b> / 호차를 확인할 수 있습니다.</div>
   </div>
 
   <div class="card">
@@ -37,101 +38,89 @@ tr:hover td { background:#fcfcff; }
       <input id="q" type="text" placeholder="이름 입력 (예: 홍길동)" />
       <button id="btn" onclick="run()">검색</button>
     </div>
-    <div class="helper">※ 종합운동장역 탑승자는 1·2호차가 균등 분배되도록 자동 배정됩니다(이름 기준 안정적 분배).</div>
+    <div class="helper">※ 이름 일부만 입력해도 검색됩니다. 동명이인은 모두 표시됩니다.</div>
+    <div id="err" class="err"></div>
   </div>
 
   <div class="card">
     <div class="table-wrap">
       <table>
-        <thead><tr><th>이름</th><th>부서</th><th>소속</th><th>탑승지</th><th>호차</th></tr></thead>
+        <thead><tr><th>이름</th><th>부서</th><th>소속</th><th>승하차지</th><th>호차</th></tr></thead>
         <tbody id="rows"></tbody>
       </table>
     </div>
     <div class="count" id="count"></div>
   </div>
 
-  <div class="footer">© <span id="today"></span> Yamoiza · GitHub Pages ready</div>
+  <div class="footer">© <span id="today"></span> Yamoiza · GitHub Pages / Local Server</div>
 
+  <!-- SheetJS -->
+  <script src="https://cdn.jsdelivr.net/npm/xlsx@0.18.5/dist/xlsx.full.min.js"></script>
 <script>
-const CSV_URL = "./data/bus_records.csv";
-const COLUMNS = ["이름","부서","소속","탑승지","호차"];
+const XLSX_URL = "./data/bus_records.xlsx?v=" + Date.now(); // 캐시 무력화
 document.getElementById('today').textContent = new Date().toISOString().slice(0,10);
 
 const rowsEl = document.getElementById('rows');
 const countEl = document.getElementById('count');
 const qEl = document.getElementById('q');
+const errEl = document.getElementById('err');
+const COLUMNS = ["이름","부서","소속","승하차지","호차"];
 
 function norm(s){ return (s||"").toString().trim().replace(/\s+/g,"").toLowerCase(); }
 
-// 간단 CSV 파서(따옴표/콤마 기본 처리, CR/LF, BOM 제거)
-function parseCSV(text){
-  if (text.charCodeAt(0) === 0xFEFF) text = text.slice(1); // BOM
-  const lines = text.replace(/\r\n/g,"\n").replace(/\r/g,"\n").split("\n").filter(Boolean);
-  if(!lines.length) return [];
+// 시트명 → 승하차지/호차 매핑(요청사항)
+function mapFromSheet(sheetName){
+  const n = String(sheetName).replace(/\s+/g,"");
+  if(n.includes("사당")) return { place: "사당역", car: "-" };
+  if(n.includes("종운1호차") || n.includes("1호차")) return { place: "종합운동장역1호차", car: "1호차" };
+  if(n.includes("종운2호차") || n.includes("2호차")) return { place: "종합운동장역2호차", car: "2호차" };
+  if(n.includes("종운")) return { place: "종합운동장역", car: "-" }; // 예외
+  return { place: "", car: "" };
+}
+
+// 헤더 추정(상단 50행 안에서 이름 컬럼이 보이는 줄)
+function headerRowIndex(rows){
+  const re = /(예약자명|이름|성함)/;
+  for(let i=0;i<Math.min(rows.length,50);i++){
+    if((rows[i]||[]).some(v => re.test(String(v)))) return i;
+  }
+  return 0;
+}
+
+async function loadXLSX(){
+  const resp = await fetch(XLSX_URL, {cache:"no-store"});
+  if(!resp.ok) throw new Error("엑셀 불러오기 실패: " + resp.status + " " + resp.statusText);
+  const buf  = await resp.arrayBuffer();
+  const wb   = XLSX.read(buf, {type:'array'});
+
   const out = [];
-  const header = splitCSVLine(lines[0]);
-  for(let i=1;i<lines.length;i++){
-    const cells = splitCSVLine(lines[i]);
-    const row = {};
-    for(let c=0;c<header.length;c++){
-      row[header[c]] = cells[c] || "";
+  for(const sheetName of wb.SheetNames){
+    const ws    = wb.Sheets[sheetName];
+    const rows  = XLSX.utils.sheet_to_json(ws, {header:1, defval:""});
+    if(!rows.length) continue;
+
+    const hIdx  = headerRowIndex(rows);
+    const head  = rows[hIdx].map(x => String(x).trim());
+    const map   = mapFromSheet(sheetName);
+
+    for(let r=hIdx+1; r<rows.length; r++){
+      const arr = rows[r] || [];
+      const obj = {};
+      head.forEach((h,ci)=>{ obj[h] = (arr[ci] ?? ""); });
+
+      const name = obj["예약자명"] || obj["이름"] || obj["성함"] || "";
+      if(!name) continue;
+
+      out.push({
+        "이름": name,
+        "부서": obj["부서명"] || obj["부서"] || "",
+        "소속": obj["소속 선택"] || obj["소속"] || "",
+        "승하차지": map.place || (obj["탑승지"] || obj["승하차지"] || ""),
+        "호차": map.car || (obj["호차"] || "")
+      });
     }
-    out.push(row);
   }
   return out;
-}
-
-function splitCSVLine(line){
-  const res=[]; let cur=""; let inQ=false;
-  for(let i=0;i<line.length;i++){
-    const ch=line[i];
-    if(inQ){
-      if(ch===`"`){
-        if(line[i+1]==='"'){ cur+='"'; i++; }
-        else { inQ=false; }
-      }else{ cur+=ch; }
-    }else{
-      if(ch===`,`) { res.push(cur); cur=""; }
-      else if(ch===`"`) { inQ=true; }
-      else { cur+=ch; }
-    }
-  }
-  res.push(cur);
-  return res;
-}
-
-// 값 정규화
-function normalizeStop(s){
-  s = s || "";
-  s = s.replaceAll("종운","종합운동장역").replaceAll("종합운동장","종합운동장역");
-  if(s.includes("사당")) return "사당역";
-  if(s.includes("종합운동장")) return "종합운동장역";
-  return s || "사당역";
-}
-function stableHash(str){
-  let h=0; for(let i=0;i<str.length;i++){ h=((h<<5)-h)+str.charCodeAt(i); h|=0; }
-  return Math.abs(h);
-}
-
-let DATA = [];
-async function load(){
-  const resp = await fetch(CSV_URL, {cache:"no-store"});
-  const text = await resp.text();
-  const rows = parseCSV(text);
-  // 표준화 + 호차 자동 배정
-  DATA = rows.map(r=>{
-    const obj = {};
-    for(const c of COLUMNS) obj[c] = r[c] ?? "";
-    obj["탑승지"] = normalizeStop(obj["탑승지"]);
-    let h = (obj["호차"]||"").trim();
-    if(obj["탑승지"]==="사당역" && !h) h = "-";
-    if(obj["탑승지"]==="종합운동장역" && !["1호차","2호차"].includes(h)){
-      // 이름 기반 안정적 1/2호차 분배(균등에 가깝게)
-      h = (stableHash(obj["이름"]) % 2 === 0) ? "1호차" : "2호차";
-    }
-    obj["호차"] = h || "-";
-    return obj;
-  });
 }
 
 function render(list){
@@ -148,17 +137,17 @@ function render(list){
   countEl.textContent = list.length ? `${list.length}건 검색됨` : "검색 결과 없음";
 }
 
+let DATA = [];
 function run(){
   const q = norm(qEl.value);
   const out = q ? DATA.filter(r => norm(r["이름"]).includes(q)) : [];
   render(out);
 }
-
 qEl.addEventListener("keydown", e => { if(e.key==="Enter") run(); });
 
-load().then(()=>render([])).catch(err=>{
-  countEl.textContent = "데이터 로드 실패: " + String(err);
-});
+loadXLSX()
+  .then(rows => { DATA = rows; errEl.textContent=""; render([]); })
+  .catch(err => { errEl.textContent = "데이터 로드 실패: " + String(err); });
 </script>
 </body>
 </html>
